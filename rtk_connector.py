@@ -30,6 +30,7 @@ import io
 import json
 import os
 import ssl
+import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -364,16 +365,61 @@ def _parse_call_dt(value: str | None) -> datetime | None:
     return moment
 
 
+CALL_CSV_COLUMNS = (
+    "session_id",
+    "call_type",
+    "direction",
+    "state",
+    "orig_number",
+    "orig_pin",
+    "dest_number",
+    "answering_sipuri",
+    "answering_pin",
+    "start_call_date",
+    "duration",
+    "is_voicemail",
+    "is_record",
+    "is_fax",
+    "status_code",
+    "status_string",
+)
+
+
 def _decode_csv_bytes(content: bytes) -> list[dict[str, str]]:
-    """Распаковывает .csv.gz (или обычный .csv) в список словарей."""
-    raw = gzip.decompress(content) if content[:2] == b"\x1f\x8b" else content
+    """Распаковывает .csv.gz/.zip (или обычный .csv) в список словарей."""
+    if content[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(content)
+    elif content[:4] == b"PK\x03\x04":
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            names = [name for name in archive.namelist() if name.lower().endswith(".csv")]
+            if not names:
+                names = archive.namelist()
+            raw = archive.read(names[0]) if names else b""
+    else:
+        raw = content
     text = raw.decode("utf-8-sig", errors="replace").strip()
     if not text:
         return []
     first_line = text.splitlines()[0]
     delimiter = ";" if first_line.count(";") > first_line.count(",") else ","
-    reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
-    return [{(k or "").strip(): (v or "").strip() for k, v in row.items()} for row in reader]
+    rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
+    if not rows:
+        return []
+    header = [cell.strip() for cell in rows[0]]
+    if [cell.lower() for cell in header[:3]] == ["session_id", "call_type", "direction"]:
+        data_rows = rows[1:]
+    else:
+        # RTK отдаёт CSV без строки заголовка — колонки идут в порядке CALL_CSV_COLUMNS.
+        header = list(CALL_CSV_COLUMNS)
+        data_rows = rows
+    return [
+        {
+            name: (row[index].strip() if index < len(row) else "")
+            for index, name in enumerate(header)
+        }
+        for row in data_rows
+        if any(cell.strip() for cell in row)
+    ]
 
 
 def _directory_index(users_data: dict) -> tuple[dict[str, dict], dict[str, dict], dict[str, str]]:
@@ -665,7 +711,9 @@ class RtkConnector(Connector):
         raw = _text(ctx.value("api_url")) or _text(os.environ.get("RTK_API_URL")) or BASE_URL
         return raw.rstrip("/")
 
-    async def _post_raw(self, ctx: Context, path: str, body: dict):
+    async def _post_raw(
+        self, ctx: Context, path: str, body: dict, *, allow_not_found: bool = False
+    ):
         client_id, sign_key = self._credentials(ctx)
         body_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers = {
@@ -692,6 +740,8 @@ class RtkConnector(Connector):
                 headers=headers,
                 timeout=60.0,
             )
+        if response.status_code == 404 and allow_not_found:
+            return response
         if response.status_code in (401, 403):
             detail = _error_detail(response)
             suffix = f" ({detail})" if detail else ""
@@ -784,7 +834,11 @@ class RtkConnector(Connector):
 
     async def _try_download(self, ctx: Context, order_id: str) -> bytes | None:
         """Пытается скачать .csv.gz; возвращает None, если файл ещё не готов."""
-        response = await self._post_raw(ctx, DOWNLOAD_HISTORY_PATH, {"order_id": order_id})
+        response = await self._post_raw(
+            ctx, DOWNLOAD_HISTORY_PATH, {"order_id": order_id}, allow_not_found=True
+        )
+        if response.status_code == 404:
+            return None
         content_type = (response.headers.get("content-type") or "").lower()
         if "application/json" in content_type or response.content.lstrip().startswith(b"{"):
             try:
